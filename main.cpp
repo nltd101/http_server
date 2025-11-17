@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <vector>
 #include <mutex>
+#include <errno.h>
 
 const int PORT = 8080;
 const int MAX_EVENTS = 10240;
@@ -29,15 +30,13 @@ using TimePoint = std::chrono::time_point<Clock>;
 struct Client {
     int fd;
     TimePoint start_time;
-};
-struct CachedFile {
-    std::string content;
-    time_t mtime;
+    std::string request;      // accumulated request data
+    std::string out_buf;      // data waiting to be written
+    size_t out_offset = 0;    // write offset into out_buf
 };
 
-// File cache
-std::unordered_map<std::string, CachedFile> file_cache;
-std::mutex cache_mtx;
+// Preloaded static files (immutable after preload)
+static std::unordered_map<std::string, std::string> static_files;
 
 // Simple route table
 std::map<std::string, std::string> route_table = {
@@ -63,39 +62,19 @@ std::string parse_path(const std::string& request) {
 
 // Load file content into cache
 std::string get_file_content(const std::string& filename) {
+    // Return preloaded file if available
+    auto it = static_files.find(filename);
+    if (it != static_files.end()) return it->second;
+
+    // Fallback: try to read from disk (not expected for preloaded routes)
     struct stat st;
     if (stat(filename.c_str(), &st) != 0) {
-        // File not found
         return "<h1>404 Not Found</h1>";
     }
-
-    time_t file_mtime = st.st_mtime;
-
-    {
-        std::lock_guard<std::mutex> lock(cache_mtx);
-        auto it = file_cache.find(filename);
-        if (it != file_cache.end() && it->second.mtime == file_mtime) {
-            // Cache valid
-            return it->second.content;
-        }
-    }
-
-    // Load file from disk
     std::ifstream file(filename, std::ios::in | std::ios::binary);
-    if (!file) {
-        return "<h1>404 Not Found</h1>";
-    }
-
-    std::string content((std::istreambuf_iterator<char>(file)),
-                         std::istreambuf_iterator<char>());
+    if (!file) return "<h1>404 Not Found</h1>";
+    std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     file.close();
-
-    // Update cache
-    {
-        std::lock_guard<std::mutex> lock(cache_mtx);
-        file_cache[filename] = CachedFile{content, file_mtime};
-    }
-
     return content;
 }
 // Worker thread
@@ -113,6 +92,7 @@ void worker(int listen_fd) {
         int n = epoll_wait(epfd, events, MAX_EVENTS, -1);
         for (int i = 0; i < n; ++i) {
             int fd = events[i].data.fd;
+            uint32_t evs = events[i].events;
             if (fd == listen_fd) {
                 while (true) {
                     int client_fd = accept(listen_fd, nullptr, nullptr);
@@ -124,23 +104,87 @@ void worker(int listen_fd) {
                     ev.data.fd = client_fd;
                     epoll_ctl(epfd, EPOLL_CTL_ADD, client_fd, &ev);
 
-                    clients[client_fd] = Client{client_fd, Clock::now()};
+                    clients[client_fd] = Client{client_fd, Clock::now(), std::string(), std::string(), 0};
                 }
             } else {
-                char buffer[BUFFER_SIZE];
-                ssize_t nread = read(fd, buffer, sizeof(buffer));
-                if (nread <= 0) {
-                    close(fd);
-                    clients.erase(fd);
+                // Handle EPOLLOUT (continue pending writes)
+                if (evs & EPOLLOUT) {
+                    auto it = clients.find(fd);
+                    if (it == clients.end()) {
+                        epoll_ctl(epfd, EPOLL_CTL_DEL, fd, nullptr);
+                        close(fd);
+                        continue;
+                    }
+                    Client &c = it->second;
+                    while (c.out_offset < c.out_buf.size()) {
+                        ssize_t nw = write(fd, c.out_buf.data() + c.out_offset, c.out_buf.size() - c.out_offset);
+                        if (nw > 0) {
+                            c.out_offset += nw;
+                            continue;
+                        } else if (nw == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                            break; // try later
+                        } else {
+                            // error
+                            break;
+                        }
+                    }
+                    if (c.out_offset >= c.out_buf.size()) {
+                        // finished sending response
+                        auto start = c.start_time;
+                        double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                        std::cout << "Client " << fd << " served in " << ms << " ms\n";
+                        epoll_ctl(epfd, EPOLL_CTL_DEL, fd, nullptr);
+                        close(fd);
+                        clients.erase(it);
+                    }
                     continue;
                 }
 
-                std::string request(buffer, buffer + nread);
-                std::string path = parse_path(request);
+                // EPOLLIN: read until EAGAIN
+                auto it = clients.find(fd);
+                if (it == clients.end()) {
+                    // unknown fd
+                    epoll_ctl(epfd, EPOLL_CTL_DEL, fd, nullptr);
+                    close(fd);
+                    continue;
+                }
+                Client &c = it->second;
+                bool closed_by_peer = false;
+                while (true) {
+                    char buffer[BUFFER_SIZE];
+                    ssize_t nread = read(fd, buffer, sizeof(buffer));
+                    if (nread > 0) {
+                        c.request.append(buffer, buffer + nread);
+                        continue;
+                    } else if (nread == 0) {
+                        closed_by_peer = true;
+                        break;
+                    } else {
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                            break; // drained
+                        } else {
+                            closed_by_peer = true;
+                            break;
+                        }
+                    }
+                }
 
+                if (closed_by_peer) {
+                    epoll_ctl(epfd, EPOLL_CTL_DEL, fd, nullptr);
+                    close(fd);
+                    clients.erase(it);
+                    continue;
+                }
+
+                // Check if full HTTP header received (simple check)
+                if (c.request.find("\r\n\r\n") == std::string::npos) {
+                    // wait for more data
+                    continue;
+                }
+
+                std::string path = parse_path(c.request);
                 std::string filename = "static/404.html";
                 if (route_table.count(path)) filename = route_table[path];
-
                 std::string content = get_file_content(filename);
 
                 std::string header =
@@ -149,15 +193,40 @@ void worker(int listen_fd) {
                     "Content-Type: text/html\r\n"
                     "Connection: close\r\n\r\n";
 
-                write(fd, header.c_str(), header.size());
-                write(fd, content.c_str(), content.size());
+                // Prepare output buffer
+                c.out_buf.clear();
+                c.out_buf.reserve(header.size() + content.size());
+                c.out_buf.append(header);
+                c.out_buf.append(content);
+                c.out_offset = 0;
 
-                auto start = clients[fd].start_time;
-                double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-                std::cout << "Client " << fd << " served in " << ms << " ms\n";
+                // Try to write immediately
+                while (c.out_offset < c.out_buf.size()) {
+                    ssize_t nw = write(fd, c.out_buf.data() + c.out_offset, c.out_buf.size() - c.out_offset);
+                    if (nw > 0) {
+                        c.out_offset += nw;
+                        continue;
+                    } else if (nw == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                        // need to wait for EPOLLOUT
+                        epoll_event mod{};
+                        mod.events = EPOLLIN | EPOLLET | EPOLLOUT;
+                        mod.data.fd = fd;
+                        epoll_ctl(epfd, EPOLL_CTL_MOD, fd, &mod);
+                        break;
+                    } else {
+                        // error
+                        break;
+                    }
+                }
 
-                close(fd);
-                clients.erase(fd);
+                if (c.out_offset >= c.out_buf.size()) {
+                    auto start = c.start_time;
+                    double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+                    std::cout << "Client " << fd << " served in " << ms << " ms\n";
+                    epoll_ctl(epfd, EPOLL_CTL_DEL, fd, nullptr);
+                    close(fd);
+                    clients.erase(it);
+                }
             }
         }
     }
@@ -188,6 +257,29 @@ int main() {
         perror("listen");
         return 1;
     }
+
+    // Preload static files into memory before spawning workers
+    auto preload = [&](const std::map<std::string, std::string>& routes) {
+        for (auto &p : routes) {
+            const std::string &path = p.second;
+            std::ifstream file(path, std::ios::in | std::ios::binary);
+            if (!file) {
+                static_files[path] = "<h1>404 Not Found</h1>";
+                continue;
+            }
+            std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+            static_files[path] = std::move(content);
+            file.close();
+        }
+        // ensure 404 exists
+        if (!static_files.count("static/404.html")) {
+            std::ifstream f("static/404.html", std::ios::in | std::ios::binary);
+            if (f) static_files["static/404.html"] = std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            else static_files["static/404.html"] = "<h1>404 Not Found</h1>";
+        }
+    };
+
+    preload(route_table);
 
     std::cout << "Server running on port " << PORT << " with " << THREAD_COUNT << " threads\n";
 
