@@ -21,7 +21,7 @@
 #include <csignal>
 
 
-const int MAX_EVENTS = 1024;
+const int MAX_EVENTS = 16384;
 const int BUFFER_SIZE = 4096;
 
 struct Client {
@@ -53,7 +53,7 @@ void set_nonblocking(int fd) {
 
 class Worker  {
     int listen_fd;
-    int sum_latency = 0;
+    long long sum_latency = 0;
     int count_latency = 0;
 
 public:
@@ -69,11 +69,11 @@ public:
             avg= 0;
         }
         else {
-            avg = 1.0*sum_latency/(count_latency*1000);
+            avg = 1.0*sum_latency/(count_latency);
         }
      
         std::ostringstream oss;
-        oss << "Average latency: " << avg << " ms, "
+        oss << "Average latency: " << avg/1000 << " ms, "
             << "samples counted: " << count_latency;
         sum_latency = 0;
         count_latency = 0;
@@ -243,11 +243,23 @@ private:
 
     void prepare_response(Client& c) {
         std::string path = parse_path(c.request);
+        if (path=="/api/test") {
+            std::string post_body = "";
+           
+            // c.body = R"({"status":"success"})";
+
+            
+            c.header = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            c.header_sent = 0;
+            c.body_sent = 0;
+            c.file_fd = -1;
+            return;
+        }
         std::string method = c.request.substr(0, c.request.find(' '));
         if (method == "POST" || (path.size() >= 5 && path.substr(0,5)=="/api/")) {
-            size_t body_pos = c.request.find("\r\n\r\n");
-            std::string post_body = (body_pos != std::string::npos) ? 
-                                    c.request.substr(body_pos + 4) : "";
+            / size_t body_pos = c.request.find("\r\n\r\n");
+            std::string post_body =  (body_pos != std::string::npos) ? 
+                                     c.request.substr(body_pos + 4) : "";
             
             c.body = R"({"status":"success","data":")" + post_body + R"("})";;
 
@@ -261,7 +273,7 @@ private:
             c.file_fd = -1;
             return;
         } else {
-            std::string filename = "static" + (path == "/" ? "/index.html" : path);
+            std::string filename = "src/static" + (path == "/" ? "/index.html" : path);
 
             struct stat st;
             if (stat(filename.c_str(), &st) != 0) {

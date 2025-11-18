@@ -2,7 +2,7 @@
 
 
 const int PORT = 8080;
-const int THREAD_COUNT = 8;
+const int THREAD_COUNT = std::thread::hardware_concurrency()*3;
 using namespace std;
 
 
@@ -58,7 +58,7 @@ int main() {
             for (int i = 0; i < workers.size(); i++ ){
                 cout<<"id Worker = "<<workers[i].id<<", "<<workers[i].buildReport()<<endl;
             }
-            this_thread::sleep_for(std::chrono::seconds(15));
+            this_thread::sleep_for(std::chrono::minutes(1));
         };
     });
     monitor_thread.join();
