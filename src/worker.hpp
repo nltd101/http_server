@@ -257,7 +257,7 @@ private:
         }
         std::string method = c.request.substr(0, c.request.find(' '));
         if (method == "POST" || (path.size() >= 5 && path.substr(0,5)=="/api/")) {
-            / size_t body_pos = c.request.find("\r\n\r\n");
+            size_t body_pos = c.request.find("\r\n\r\n");
             std::string post_body =  (body_pos != std::string::npos) ? 
                                      c.request.substr(body_pos + 4) : "";
             

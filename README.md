@@ -1,4 +1,4 @@
-# C++ Mini Project
+# Description
 
 A high-performance HTTP static file server in C++ using epoll (edge-triggered) and non-blocking I/O. Built to explore event-driven architecture and high-concurrency patterns.
 
@@ -6,8 +6,6 @@ A high-performance HTTP static file server in C++ using epoll (edge-triggered) a
 
 - **Epoll + Non-blocking I/O**: Edge-triggered mode with proper EAGAIN handling
 - **Multi-threaded**: Worker threads with independent epoll instances
-- **Memory-cached files**: Static content preloaded to eliminate disk I/O
-- **High throughput**: Handles 10k+ concurrent connections efficiently
 
 ## Quick Start
 
@@ -61,15 +59,20 @@ wrk -t4 -c10000 -d3s http://127.0.0.1:8080/api/test
 **Test Environment**: WSL, 4 CPU cores, 4GB RAM
 
 ```bash
-dat@DESKTOP-KA56882:/mnt/d/project/simple_http$ wrk -t4 -c10000 -d3s http://127.0.0.1:8080/api/test
-Running 10s test @ http://127.0.0.1:8080/api/test
-  4 threads and 10000 connections
+~$ wrk -t8 -c2000 -d30s --latency http://127.0.0.1:8080/api/test
+Running 30s test @ http://127.0.0.1:8080/api/test
+  8 threads and 2000 connections
   Thread Stats   Avg      Stdev     Max   +/- Stdev
-    Latency    69.76ms   28.19ms 258.44ms   76.35%
-    Req/Sec    19.28k     5.47k   39.52k    81.91%
-  710,791 requests in 10.13s, 25.76MB read
-Requests/sec:  70,168.06
-Transfer/sec:      2.54MB
+    Latency    10.95ms    4.14ms  37.39ms   68.19%
+    Req/Sec    13.34k     0.86k   26.05k    75.62%
+  Latency Distribution
+     50%    8.76ms
+     75%   15.01ms
+     90%   16.43ms
+     99%   20.80ms
+  3189001 requests in 30.10s, 115.57MB read
+Requests/sec: 105937.91
+Transfer/sec:      3.84MB
 ```
 
 ## Architecture Highlights
